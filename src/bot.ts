@@ -1,6 +1,5 @@
 // The bot's behaviour, kept apart from Slack's and Express's wiring (index.ts)
 // so it can be tested without either.
-import { PendingQuestions } from "./askOwner.js";
 import { parseCallCommand } from "./commands.js";
 import type { Config } from "./config.js";
 import { type SignedRequest, verifyRequest } from "./signature.js";
@@ -9,8 +8,8 @@ import type { CallRecord, Store } from "./store.js";
 import type { ThunderPhoneApi } from "./thunderphone.js";
 import { TurnBatcher, formatTurns } from "./turns.js";
 
-// Posts a message in a Slack thread.
-export type PostToSlack = (channel: string, threadTs: string, text: string) => Promise<void>;
+// Posts a message in a Slack thread and returns the new message's ts.
+export type PostToSlack = (channel: string, threadTs: string, text: string) => Promise<string | undefined>;
 
 export interface SlackMessage {
   // "mention" for app_mention events, "message" for message events.
@@ -40,14 +39,17 @@ type BotConfig = Pick<
   | "agentId"
   | "ownerName"
   | "contacts"
-  | "askOwnerWaitSeconds"
+  | "toolHoldTimeoutSeconds"
   | "turnBatchSeconds"
   | "thunderphoneAppUrl"
 >;
 
 export class Bot {
   readonly turns: TurnBatcher;
-  readonly questions = new PendingQuestions();
+
+  // The newest question asked on each call, so a failed delivery only restores
+  // a question no newer one has replaced.
+  private readonly lastAsked = new Map<CallRecord["callId"], string>();
 
   constructor(
     private readonly config: BotConfig,
@@ -86,7 +88,7 @@ export class Bot {
     if (!this.store.markSeen(`slack:${message.source}:${message.channel}:${message.ts}`)) return;
 
     const text = slackToPlain(message.text);
-    if (action === "reply") await this.onThreadReply(call!, text);
+    if (action === "reply") await this.onThreadReply(call!, text, message.user);
     else await this.onCommand(message, root, text);
   }
 
@@ -134,7 +136,7 @@ export class Bot {
     );
   }
 
-  private async onThreadReply(call: CallRecord, text: string): Promise<void> {
+  private async onThreadReply(call: CallRecord, text: string, user: string): Promise<void> {
     const say = (reply: string) => this.post(call.channel, call.threadTs, reply);
     if (!text) return;
     if (call.ended) {
@@ -142,20 +144,45 @@ export class Bot {
       return;
     }
 
-    // A reply to the agent's question answers it.
-    if (this.questions.answer(call.callId, text)) {
-      await say(":white_check_mark: Passed your answer to the agent.");
-      return;
+    // The first reply to an open question answers it. Clear the question
+    // first, so a second reply sent meanwhile goes to the agent as a whisper.
+    const question = call.question;
+    if (!question) return this.whisper(call, text, ":speech_balloon: Whispered to the agent.");
+    this.store.setQuestion(call.callId, undefined);
+    if (Date.now() - question.askedAt >= this.config.toolHoldTimeoutSeconds * 1000) {
+      return this.whisper(call, text, STOPPED_WAITING);
     }
 
-    // Otherwise it's a whisper: guidance only the agent hears.
+    const delivery = await this.api.deliverToolResult(call.callId, question.requestId, {
+      answer: text,
+      answered_by: user,
+    });
+    if (delivery === "accepted") {
+      await say(":white_check_mark: Passed your answer to the agent.");
+    } else if (delivery === "closed") {
+      // The call ended, or the agent stopped waiting (the hold timed out).
+      await this.whisper(call, text, STOPPED_WAITING);
+    } else {
+      // Keep the question open so the next reply tries again, unless the
+      // agent asked a newer one meanwhile.
+      if (!call.question && !call.ended && this.lastAsked.get(call.callId) === question.requestId) {
+        this.store.setQuestion(call.callId, question);
+      }
+      console.error(`Delivering the answer for call ${call.callId} failed: ${delivery.error}`);
+      await say(`Couldn't pass your answer to the agent: ${escapeSlack(delivery.error)}. Reply again to retry.`);
+    }
+  }
+
+  // Sends guidance only the agent hears, and confirms with `sentNote`.
+  private async whisper(call: CallRecord, text: string, sentNote: string): Promise<void> {
+    const say = (reply: string) => this.post(call.channel, call.threadTs, reply);
     if (text.length > WHISPER_MAX_CHARS) {
       await say(`That's ${text.length} characters; a whisper can be at most ${WHISPER_MAX_CHARS}. Please shorten it.`);
       return;
     }
     const result = await this.api.whisper(call.callId, text);
     if (result === "sent") {
-      await say(":speech_balloon: Whispered to the agent.");
+      await say(sentNote);
     } else if (result === "ended") {
       this.store.markEnded(call.callId);
       await say("The call has ended, so the agent didn't get that.");
@@ -212,9 +239,9 @@ export class Bot {
   }
 
   private async onComplete(call: CallRecord, data: Record<string, unknown>): Promise<void> {
-    // Mark the call ended first, so turns and replies arriving meanwhile are dropped.
+    // Mark the call ended first (which also drops an open question), so turns
+    // and replies arriving meanwhile are dropped.
     this.store.markEnded(call.callId);
-    this.questions.cancel(call.callId);
     const streamedLines = this.turns.hasLines(call.callId);
     await this.turns.close(call.callId);
     await this.post(call.channel, call.threadTs, this.completionMessage(call, data, streamedLines));
@@ -249,9 +276,11 @@ export class Bot {
 
   // ---- ask_owner tool -------------------------------------------------------
 
-  // `signal` aborts when ThunderPhone closes the request (it stopped waiting),
-  // so the question no longer catches the next reply.
-  async handleAskOwner(req: SignedRequest, signal?: AbortSignal): Promise<HttpResult> {
+  // The tool runs in hold mode: post the question to the call's thread and
+  // answer at once with a pending result. The caller hears hold music until
+  // the reply is delivered with POST /v1/calls/{call_id}/tool-results
+  // (onThreadReply), or until the tool's timeout.
+  async handleAskOwner(req: SignedRequest): Promise<HttpResult> {
     const callIdHeader = req.headers["x-thunderphone-call-id"];
     // The dashboard's "Validate & Save" sends a test request with no call.
     // Depending on the request format it is unsigned or carries the call id
@@ -273,6 +302,7 @@ export class Bot {
       return { status: 400, body: { error: "invalid JSON" } };
     }
 
+    // Anything but a pending reply reaches the agent as the tool's result.
     const call = this.store.getCall(Number(callIdHeader));
     if (!call || call.ended) {
       return { status: 200, body: { answer: null, note: UNREACHABLE_NOTE } };
@@ -281,38 +311,27 @@ export class Bot {
       return { status: 200, body: { answer: null, note: "Call ask_owner with a short question." } };
     }
 
-    const waitSeconds = this.config.askOwnerWaitSeconds;
-    // Register the wait before posting, so even an instant reply is caught.
-    const question = this.questions.wait(call.callId, waitSeconds * 1000);
-    signal?.addEventListener("abort", question.cancel, { once: true });
-    if (signal?.aborted) question.cancel();
+    let questionTs: string | undefined;
     try {
-      await this.post(
+      questionTs = await this.post(
         call.channel,
         call.threadTs,
         `:raising_hand: *The agent asks:* ${escapeSlack(questionText)}\n` +
-          `Reply in this thread to answer. The agent waits up to ${Math.round(waitSeconds)} seconds.`,
+          `Reply in this thread to answer. The other person is on hold for up to ${formatWait(this.config.toolHoldTimeoutSeconds)}.`,
       );
     } catch (error) {
-      question.cancel();
       console.error(`Posting the question for call ${call.callId} failed`, error);
       return { status: 200, body: { answer: null, note: UNREACHABLE_NOTE } };
     }
 
-    const outcome = await question.outcome;
-    if (outcome.answer !== null) return { status: 200, body: { answer: outcome.answer } };
+    // The call may have ended while the question was being posted.
+    if (call.ended) return { status: 200, body: { answer: null, note: "The call has ended." } };
 
-    // Tell the thread only when the wait ran out, not when the call ended,
-    // ThunderPhone gave up or a newer question replaced this one.
-    if (outcome.reason === "timeout") {
-      await this.post(
-        call.channel,
-        call.threadTs,
-        ":hourglass: No answer in time, so the agent will offer to take a message. " +
-          "A reply here still reaches the agent as a whisper while the call is live.",
-      ).catch((error) => console.error("Posting the timeout note failed", error));
-    }
-    return { status: 200, body: { answer: null, note: "No reply yet. Offer to take a message." } };
+    // One question per call: a newer one replaces any earlier one.
+    const requestId = `q-${call.channel}-${questionTs ?? Date.now()}`;
+    this.lastAsked.set(call.callId, requestId);
+    this.store.setQuestion(call.callId, { requestId, askedAt: Date.now() });
+    return { status: 200, body: { status: "pending", request_id: requestId } };
   }
 
   private isAllowed(user: string): boolean {
@@ -321,6 +340,11 @@ export class Bot {
 }
 
 const UNREACHABLE_NOTE = "The owner can't be reached on this call. Offer to take a message.";
+const STOPPED_WAITING = ":speech_balloon: The agent had stopped waiting for an answer, so I whispered your reply instead.";
+
+function formatWait(seconds: number): string {
+  return seconds % 60 === 0 ? `${seconds / 60} min` : `${seconds} s`;
+}
 
 function formatDuration(seconds: number): string {
   const minutes = Math.floor(seconds / 60);

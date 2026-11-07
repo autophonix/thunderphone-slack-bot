@@ -1,6 +1,7 @@
-// The two ThunderPhone API calls the bot makes.
-// POST /v1/call:                 https://thunderphone.com/docs/api-reference/outbound-calls
-// POST /v1/calls/{id}/whisper:   https://thunderphone.com/docs/api-reference/calls#whisper-to-the-agent
+// The three ThunderPhone API calls the bot makes.
+// POST /v1/call:                   https://thunderphone.com/docs/api-reference/outbound-calls
+// POST /v1/calls/{id}/whisper:     https://thunderphone.com/docs/api-reference/calls#whisper-to-the-agent
+// POST /v1/calls/{id}/tool-results https://thunderphone.com/docs/api-reference/calls#deliver-a-tool-result
 
 export interface StartCallRequest {
   fromNumber: string;
@@ -17,9 +18,14 @@ export type StartCallResult =
 
 export type WhisperResult = "sent" | "ended" | { error: string };
 
+// "closed": the call is no longer live, or it has no open tool request with
+// this request_id (already answered, or past the tool's timeout).
+export type ToolResultDelivery = "accepted" | "closed" | { error: string };
+
 export interface ThunderPhoneApi {
   startCall(request: StartCallRequest): Promise<StartCallResult>;
   whisper(callId: number, text: string): Promise<WhisperResult>;
+  deliverToolResult(callId: number, requestId: string, result: unknown): Promise<ToolResultDelivery>;
 }
 
 export class ThunderPhoneClient implements ThunderPhoneApi {
@@ -66,6 +72,18 @@ export class ThunderPhoneClient implements ThunderPhoneApi {
     if (response.ok) return "sent";
     // 409: the call is no longer live.
     if (response.status === 409) return "ended";
+    return { error: errorMessage(response.status, await readJson(response)) };
+  }
+
+  async deliverToolResult(callId: number, requestId: string, result: unknown): Promise<ToolResultDelivery> {
+    let response: Response;
+    try {
+      response = await this.post(`/v1/calls/${callId}/tool-results`, { request_id: requestId, result });
+    } catch (error) {
+      return { error: networkError(error) };
+    }
+    if (response.ok) return "accepted"; // 202
+    if (response.status === 409) return "closed";
     return { error: errorMessage(response.status, await readJson(response)) };
   }
 

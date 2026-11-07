@@ -3,7 +3,7 @@
 //
 //   POST /slack/events               Slack Events API (Bolt checks Slack's signature)
 //   POST /thunderphone/webhook       telephony.turn and telephony.complete
-//   POST /thunderphone/tools/ask-owner   the ask_owner API connection
+//   POST /thunderphone/tools/ask-owner   the ask_owner API connection (hold mode)
 //   GET  /healthz                    for your host's health check
 import bolt from "@slack/bolt";
 import express, { type Request, type Response } from "express";
@@ -30,7 +30,8 @@ const bot = new Bot(
   new Store(config.storePath),
   new ThunderPhoneClient(config.thunderphoneApiKey, config.thunderphoneApiUrl),
   async (channel, threadTs, text) => {
-    await app.client.chat.postMessage({ channel, thread_ts: threadTs, text, unfurl_links: false });
+    const posted = await app.client.chat.postMessage({ channel, thread_ts: threadTs, text, unfurl_links: false });
+    return posted.ts;
   },
 );
 
@@ -91,12 +92,7 @@ receiver.router.post("/thunderphone/webhook", raw, async (req, res) => {
 });
 
 receiver.router.post("/thunderphone/tools/ask-owner", raw, async (req, res) => {
-  // If ThunderPhone stops waiting and closes the request, cancel the question.
-  const closed = new AbortController();
-  res.on("close", () => {
-    if (!res.writableEnded) closed.abort();
-  });
-  send(res, await bot.handleAskOwner(toSignedRequest(req), closed.signal));
+  send(res, await bot.handleAskOwner(toSignedRequest(req)));
 });
 
 receiver.router.get("/healthz", (_req, res) => {

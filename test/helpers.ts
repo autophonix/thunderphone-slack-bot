@@ -44,11 +44,13 @@ export function turnEvent(callId: number, position: number, text: string, eventI
 export function makeBot(overrides: Partial<ConstructorParameters<typeof Bot>[0]> = {}) {
   const store = new Store();
   const posts: { channel: string; threadTs: string; text: string }[] = [];
+  // Each post gets a Slack-style ts: 2000.0001, 2000.0002, ...
   // Set slack.failNext to make the next Slack post throw.
   const slack = { failNext: false };
   const api = {
     startCall: vi.fn<ThunderPhoneApi["startCall"]>(async () => ({ ok: true as const, callId: 987, replay: false })),
     whisper: vi.fn<ThunderPhoneApi["whisper"]>(async () => "sent" as const),
+    deliverToolResult: vi.fn<ThunderPhoneApi["deliverToolResult"]>(async () => "accepted" as const),
   };
   const bot = new Bot(
     {
@@ -59,7 +61,7 @@ export function makeBot(overrides: Partial<ConstructorParameters<typeof Bot>[0]>
       agentId: 12,
       ownerName: "Matthew",
       contacts: { comcast: "+18005550100" },
-      askOwnerWaitSeconds: 170,
+      toolHoldTimeoutSeconds: 600,
       turnBatchSeconds: 4,
       thunderphoneAppUrl: "https://app.thunderphone.com",
       ...overrides,
@@ -72,6 +74,7 @@ export function makeBot(overrides: Partial<ConstructorParameters<typeof Bot>[0]>
         throw new Error("Slack is down");
       }
       posts.push({ channel, threadTs, text });
+      return `2000.${String(posts.length).padStart(4, "0")}`;
     },
   );
   return { bot, store, api, posts, slack };

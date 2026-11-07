@@ -16,14 +16,15 @@ export interface Config {
   agentId: number | undefined;
   ownerName: string;
   contacts: Record<string, string>;
-  askOwnerWaitSeconds: number;
+  // The ask_owner tool's spec.timeout. A question unanswered for this long
+  // is dropped, so a later reply goes to the agent as a whisper instead.
+  toolHoldTimeoutSeconds: number;
   turnBatchSeconds: number;
   storePath: string | undefined;
 }
 
-// A tool can wait at most 180 seconds. Answer a little before that so the
-// agent gets our reply rather than a timeout error.
-const TOOL_TIMEOUT_SECONDS = 180;
+// The longest spec.timeout a tool in hold mode may have.
+const MAX_HOLD_TIMEOUT_SECONDS = 600;
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const required = (name: string): string => {
@@ -41,11 +42,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     return value;
   };
 
-  const waitSeconds = Number(env.ASK_OWNER_WAIT_SECONDS?.trim() || 170);
-  if (!(waitSeconds > 0 && waitSeconds < TOOL_TIMEOUT_SECONDS)) {
-    throw new Error(
-      `ASK_OWNER_WAIT_SECONDS must be above 0 and below ${TOOL_TIMEOUT_SECONDS}, the tool timeout`,
-    );
+  const holdTimeout = positiveInteger("TOOL_HOLD_TIMEOUT_SECONDS", MAX_HOLD_TIMEOUT_SECONDS)!;
+  if (holdTimeout > MAX_HOLD_TIMEOUT_SECONDS) {
+    throw new Error(`TOOL_HOLD_TIMEOUT_SECONDS can be at most ${MAX_HOLD_TIMEOUT_SECONDS}, the longest hold`);
   }
 
   return {
@@ -67,7 +66,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     agentId: positiveInteger("THUNDERPHONE_AGENT_ID"),
     ownerName: env.OWNER_NAME?.trim() ?? "",
     contacts: parseContacts(env.CONTACTS),
-    askOwnerWaitSeconds: waitSeconds,
+    toolHoldTimeoutSeconds: holdTimeout,
     turnBatchSeconds: positiveInteger("TURN_BATCH_SECONDS", 4)!,
     storePath: env.STORE_PATH?.trim() || "./data/store.json",
   };

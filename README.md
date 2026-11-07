@@ -17,8 +17,8 @@ fork it, deploy it, and change it to suit your team.
 - **Steer it.** Reply in the thread while the call is live, and the bot
   sends your reply to the agent as a whisper: only the agent hears it.
 - **Answer the agent's questions.** When the agent uses the `ask_owner`
-  tool, the question appears in the thread and the agent waits. Your next
-  reply is its answer.
+  tool, the question appears in the thread and the other person hears hold
+  music, for up to 10 minutes. Your next reply is the answer.
 - **Read the result.** When the call ends, the bot posts the outcome, the
   summary and a link to the call.
 
@@ -34,7 +34,7 @@ in HTTP mode) serves these routes:
 |---|---|---|
 | `POST /slack/events` | Slack | Messages and @mentions. Bolt checks Slack's signature and acknowledges at once; the work runs afterwards |
 | `POST /thunderphone/webhook` | ThunderPhone webhook endpoint | `telephony.turn`: lines posted to the thread in batches. `telephony.complete`: the result |
-| `POST /thunderphone/tools/ask-owner` | Your agent's `ask_owner` tool | Posts the question and holds the request open until a reply or `ASK_OWNER_WAIT_SECONDS` |
+| `POST /thunderphone/tools/ask-owner` | Your agent's `ask_owner` tool | Posts the question and answers at once with a pending result. The next reply in the thread goes back with `POST /v1/calls/{id}/tool-results` |
 | `GET /healthz` | Your host | Health check |
 
 ThunderPhone requests are checked with
@@ -46,9 +46,9 @@ comes from the call (what the other person said, the agent's question, the
 summary) is escaped before it is posted, so it can't ping a channel or
 disguise a link.
 
-The bot keeps which thread belongs to which call in a JSON file
-(`STORE_PATH`) for 30 days. Questions waiting for an answer live in memory, so a restart
-drops them.
+The bot keeps which thread belongs to which call, and the question the
+agent is waiting on, in a JSON file (`STORE_PATH`) for 30 days, so a
+redeploy during a hold doesn't lose the question.
 
 | File | What's in it |
 |---|---|
@@ -56,11 +56,10 @@ drops them.
 | `src/bot.ts` | What happens for each message, webhook and tool request |
 | `src/commands.ts` | Parsing `call <number or contact> <task>` |
 | `src/turns.ts` | Batching live call lines |
-| `src/askOwner.ts` | Questions waiting for a reply |
 | `src/signature.ts` | Signature V2 check |
 | `src/slackText.ts` | Escaping text for Slack, and reading Slack's message format |
-| `src/thunderphone.ts` | `POST /v1/call` and `POST /v1/calls/{id}/whisper` |
-| `src/store.ts` | The thread and event store |
+| `src/thunderphone.ts` | `POST /v1/call`, `POST /v1/calls/{id}/whisper` and `POST /v1/calls/{id}/tool-results` |
+| `src/store.ts` | The thread, question and event store |
 
 ## Set up
 
@@ -111,7 +110,7 @@ channel where you want to use it (`/invite @Phone Agent`).
 | `THUNDERPHONE_TOOL_SECRET` | yes | The organization webhook secret, which signs tool requests (step 3) |
 | `OWNER_NAME` | no | Who the agent works for. Each task is sent as `<name> asked: <task>` |
 | `CONTACTS` | no | JSON of names to numbers, such as `{"comcast": "+18005550100"}` |
-| `ASK_OWNER_WAIT_SECONDS` | no | Default `170`. Must stay below the tool's `timeout` (180) |
+| `TOOL_HOLD_TIMEOUT_SECONDS` | no | Default `600`. The `ask_owner` tool's `spec.timeout`; keep the two equal |
 | `TURN_BATCH_SECONDS` | no | Default `4` |
 | `STORE_PATH` | no | Default `./data/store.json` |
 | `PORT` | no | Railway sets it |
@@ -152,10 +151,22 @@ curl https://api.thunderphone.com/v1/webhook \
   -H "Authorization: Bearer $THUNDERPHONE_API_KEY"
 ```
 
-**The `ask_owner` API connection.** Create it, then attach it to the agent
-(agent builder → API connections) and deploy the agent. `timeout` is how
-long the agent waits, at most 180 seconds; the bot answers after
-`ASK_OWNER_WAIT_SECONDS` so its reply arrives first.
+**The `ask_owner` API connection.** The tool runs in hold mode: the bot
+posts the question to the call's thread and answers at once with
+`{"status": "pending", "request_id": "..."}`. The agent says one line,
+such as "Let me check with Matthew", and the other person hears hold music.
+When you reply in the thread, the bot sends your reply with
+[`POST /v1/calls/{call_id}/tool-results`](https://thunderphone.com/docs/api-reference/calls#deliver-a-tool-result)
+as `{"answer": "...", "answered_by": "<Slack member ID>"}`; the music fades
+out and the agent carries on with your answer. If nobody replies within
+the tool's `timeout`, the agent is told no answer came and offers next
+steps, such as taking a message.
+
+Create the connection through the API, with `spec.wait_mode` `"hold"` and
+`spec.timeout` `600` (the longest hold; without a timeout a hold ends after
+the default 20 seconds). The dashboard's API connection editor has neither
+field. Then attach it to the agent (agent builder → API connections) and
+deploy the agent.
 
 ```bash
 curl -X POST https://api.thunderphone.com/v1/integrations \
@@ -167,7 +178,7 @@ curl -X POST https://api.thunderphone.com/v1/integrations \
       "type": "function",
       "function": {
         "name": "ask_owner",
-        "description": "Ask Matthew a question in Slack and wait for his reply. Use it when you need his decision or information only he has. It can take up to three minutes. Returns {\"answer\": \"...\"}, or {\"answer\": null, \"note\": \"...\"} when he has not replied; then follow the note.",
+        "description": "Ask Matthew a question in Slack. The person you are talking to is put on hold until he replies, for up to ten minutes. Use it when you need his decision or information only he has. Returns {\"answer\": \"...\"}, or {\"answer\": null, \"note\": \"...\"} when he cannot be reached; then follow the note.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -179,25 +190,54 @@ curl -X POST https://api.thunderphone.com/v1/integrations \
           "required": ["question"]
         }
       },
-      "timeout": 180
+      "wait_mode": "hold",
+      "timeout": 600
     },
     "endpoint_url": "https://my-bot.up.railway.app/thunderphone/tools/ask-owner",
     "endpoint_method": "POST"
   }'
 ```
 
-Create it with the API rather than the dashboard: the dashboard's API
-connection editor has no timeout field, and without `spec.timeout` the agent
-gives up after the default 20 seconds. If you edit it in the dashboard
-later, check with `GET /v1/integrations/{id}` that `spec.timeout` is still
-180. The dashboard's **Validate & Save** sends a test request without a
-call; the bot answers it with a no-op so the connection saves.
+Upgrading from an earlier version of this bot? Switch the connection to hold
+mode before you deploy this one: without it the agent takes the pending reply
+as its answer straight away, and your replies only reach it as whispers.
+
+To switch an existing `ask_owner` connection to hold mode, read it, add the
+two keys to its `spec`, and send the whole `spec` back with `PATCH`
+(`$INTEGRATION_ID` is its `id`; this uses `jq`):
+
+```bash
+curl -s https://api.thunderphone.com/v1/integrations/$INTEGRATION_ID \
+  -H "Authorization: Bearer $THUNDERPHONE_API_KEY" \
+  | jq '{spec: (.spec + {wait_mode: "hold", timeout: 600})}' \
+  | curl -X PATCH https://api.thunderphone.com/v1/integrations/$INTEGRATION_ID \
+      -H "Authorization: Bearer $THUNDERPHONE_API_KEY" \
+      -H "Content-Type: application/json" \
+      -d @-
+```
+
+If you edit the connection in the dashboard later, check with
+`GET /v1/integrations/{id}` that `spec.wait_mode` is still `"hold"` and
+`spec.timeout` still 600. If you set a shorter `timeout`, set
+`TOOL_HOLD_TIMEOUT_SECONDS` to the same number: after that long the bot
+drops the question, and a later reply goes to the agent as a whisper. The
+dashboard's **Validate & Save** sends a test request without a call; the
+bot answers it with a no-op so the connection saves.
+
+Hold music doesn't always play:
+
+- When the agent is talking to a phone menu or a voicemail box, it gives
+  short spoken updates instead, since music could be heard as a reply. The
+  answer still arrives the same way.
+- A full-duplex agent doesn't hold: it gets the pending reply as the tool's
+  result straight away, and your answer then reaches it only as a whisper.
+  Give `ask_owner` to an agent that isn't full-duplex.
 
 **Agent prompt.** Add lines like these to the agent's prompt:
 
 ```text
 When you need Matthew's decision, use ask_owner with a short question.
-Tell the person you're checking with Matthew and it may take a minute.
+Tell the person you're checking with Matthew and putting them on hold.
 If there's no answer, offer to take a message or have Matthew call back.
 ```
 
@@ -238,18 +278,22 @@ ngrok, and use its address in steps 3 and 4.
 
 ## Limits
 
-- A tool waits at most **180 seconds**, so `ask_owner` can wait about three
-  minutes. For longer, change it to return at once (`{"status": "asked"}`)
-  and send the reply as a whisper when it comes; see
-  [Answer later](https://thunderphone.com/docs/guides/run-calls-from-slack#4-let-the-agent-ask-you).
-- While the tool waits, the agent gives the other person short updates and
-  doesn't otherwise reply. There's no hold music.
+- A hold lasts at most **10 minutes** (`timeout` 600). For answers that may
+  take longer, change `ask_owner` to return `{"status": "asked"}` and send
+  the reply as a whisper when it comes; see
+  [Answer by whisper](https://thunderphone.com/docs/guides/run-calls-from-slack#4-let-the-agent-ask-you).
+- While the other person is on hold, the agent doesn't answer them. If they
+  speak, the music keeps playing and the agent replies to it along with
+  your answer.
+- The bot keeps one open question per call: a newer question replaces an
+  older one, and only the first reply answers it. Later replies are
+  whispers.
 - A whisper is at most **1000 characters**; the bot refuses longer replies.
 - Turn events arrive at least once and can arrive out of order. The bot
   sorts each batch; a line that arrives after its batch went out is posted
   with the next one. The transcript in `telephony.complete` is the
   authoritative one.
-- One process only: pending questions are in memory and the store is a
-  local file. For more than one instance, move both to a shared store.
+- One process only: the store, open questions included, is a local file.
+  For more than one instance, move it to a shared store.
 - Calls follow the same rules as any outbound call. See
   [Outbound calling laws](https://thunderphone.com/docs/guides/outbound-calling-laws).

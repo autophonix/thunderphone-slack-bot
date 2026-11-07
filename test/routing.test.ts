@@ -216,4 +216,23 @@ describe("ThunderPhoneClient", () => {
       error: "502 delivery failed",
     });
   });
+
+  it("sends POST /v1/calls/{id}/tool-results and maps its responses", async () => {
+    const fetchMock = respond(202, { status: "accepted" });
+    const client = new ThunderPhoneClient("sk_test", "https://api.example.test", fetchMock);
+    expect(await client.deliverToolResult(987, "q-C1-2000.0001", { answer: "Yes", answered_by: "U1" })).toBe("accepted");
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("https://api.example.test/v1/calls/987/tool-results");
+    expect(JSON.parse(init.body as string)).toEqual({
+      request_id: "q-C1-2000.0001",
+      result: { answer: "Yes", answered_by: "U1" },
+    });
+
+    const deliver = (status: number, body: unknown) =>
+      new ThunderPhoneClient("k", "https://x", respond(status, body)).deliverToolResult(1, "q", { answer: "a" });
+    expect(await deliver(409, { detail: "no open request" })).toBe("closed");
+    expect(await deliver(404, { detail: "Not found." })).toEqual({ error: "404 Not found." });
+    expect(await deliver(400, { detail: "request_id is required" })).toEqual({ error: "400 request_id is required" });
+    expect(await deliver(502, { detail: "delivery failed" })).toEqual({ error: "502 delivery failed" });
+  });
 });

@@ -1,5 +1,5 @@
-// A tiny persistent store: which Slack thread belongs to which call, and the
-// webhook event ids already handled. It keeps everything in memory and
+// A tiny persistent store: which Slack thread belongs to which call, the
+// agent's open ask_owner question, and the webhook event ids already handled. It keeps everything in memory and
 // writes a JSON file after each change, which is plenty for one bot process.
 // Swap in Postgres or Redis if you run more than one instance.
 import fs from "node:fs";
@@ -15,6 +15,15 @@ export interface CallRecord {
   toNumber: string;
   ended: boolean;
   createdAt: number; // ms since epoch
+  // The ask_owner question the agent is on hold for, if any.
+  question?: PendingQuestion;
+}
+
+export interface PendingQuestion {
+  // Our id for this question, sent back with the answer to
+  // POST /v1/calls/{call_id}/tool-results.
+  requestId: string;
+  askedAt: number; // ms since epoch
 }
 
 interface Data {
@@ -61,12 +70,23 @@ export class Store {
     return undefined;
   }
 
+  // Ending a call also drops its open question.
   markEnded(callId: number): void {
     const call = this.calls.get(callId);
-    if (call && !call.ended) {
+    if (call && (!call.ended || call.question)) {
       call.ended = true;
+      delete call.question;
       this.persist();
     }
+  }
+
+  // Records the call's open question (one at a time), or clears it.
+  setQuestion(callId: number, question: PendingQuestion | undefined): void {
+    const call = this.calls.get(callId);
+    if (!call) return;
+    if (question) call.question = question;
+    else delete call.question;
+    this.persist();
   }
 
   // Returns true the first time an id is seen, false for a repeat.
