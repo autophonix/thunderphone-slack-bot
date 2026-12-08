@@ -21,6 +21,15 @@ export interface Config {
   toolHoldTimeoutSeconds: number;
   turnBatchSeconds: number;
   storePath: string | undefined;
+  // When true, a thread reply in a channel reaches the call only if it
+  // @mentions the bot, so the app can run without reading channel messages
+  // (drop message.channels and message.groups from the app's events).
+  // Direct messages are unchanged. Default false.
+  requireMention: boolean;
+  // When true, ask_owner refuses requests whose call id is not inside the
+  // signed body (API connection request_format "standard"). Default false
+  // until 2027-03-01, when the unsigned X-ThunderPhone-Call-ID path is removed.
+  requireSignedCallId: boolean;
 }
 
 // The longest spec.timeout a tool in hold mode may have.
@@ -40,6 +49,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     const value = Number(raw);
     if (!Number.isInteger(value) || value <= 0) throw new Error(`${name} must be a whole number above 0`);
     return value;
+  };
+
+  const flag = (name: string, fallback: boolean): boolean => {
+    const raw = env[name]?.trim().toLowerCase();
+    if (!raw) return fallback;
+    if (["true", "1", "yes"].includes(raw)) return true;
+    if (["false", "0", "no"].includes(raw)) return false;
+    throw new Error(`${name} must be true or false`);
   };
 
   const holdTimeout = positiveInteger("TOOL_HOLD_TIMEOUT_SECONDS", MAX_HOLD_TIMEOUT_SECONDS)!;
@@ -69,6 +86,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     toolHoldTimeoutSeconds: holdTimeout,
     turnBatchSeconds: positiveInteger("TURN_BATCH_SECONDS", 4)!,
     storePath: env.STORE_PATH?.trim() || "./data/store.json",
+    requireMention: flag("REQUIRE_MENTION", false),
+    requireSignedCallId: flag("REQUIRE_SIGNED_CALL_ID", false),
   };
 }
 

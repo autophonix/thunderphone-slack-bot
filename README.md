@@ -112,6 +112,8 @@ channel where you want to use it (`/invite @Phone Agent`).
 | `CONTACTS` | no | JSON of names to numbers, such as `{"comcast": "+18005550100"}` |
 | `TOOL_HOLD_TIMEOUT_SECONDS` | no | Default `600`. The `ask_owner` tool's `spec.timeout`; keep the two equal |
 | `TURN_BATCH_SECONDS` | no | Default `4` |
+| `REQUIRE_MENTION` | no | Default `false`. `true`: in channels, only thread replies that @mention the bot reach the call; see [Privacy](#privacy-channel-messages) |
+| `REQUIRE_SIGNED_CALL_ID` | no | Default `false`. `true`: `ask_owner` refuses requests whose call id isn't signed (connections still on `request_format` `standard`) |
 | `STORE_PATH` | no | Default `./data/store.json` |
 | `PORT` | no | Railway sets it |
 
@@ -194,9 +196,20 @@ curl -X POST https://api.thunderphone.com/v1/integrations \
       "timeout": 600
     },
     "endpoint_url": "https://my-bot.up.railway.app/thunderphone/tools/ask-owner",
-    "endpoint_method": "POST"
+    "endpoint_method": "POST",
+    "request_format": "retell"
   }'
 ```
+
+`request_format` `retell` puts the call id inside the signed body
+(`{"name", "call": {"call_id", ...}, "args": {"question"}}`), and the bot
+picks the call and its Slack thread from that value only. With the
+`standard` format the call id travels only in the `X-ThunderPhone-Call-ID`
+header, which no signature covers. The bot still accepts that, with a
+warning in its log, until **2027-03-01**; set `REQUIRE_SIGNED_CALL_ID=true`
+to refuse it now. To switch an existing connection, send
+`{"request_format": "retell"}` with
+`PATCH /v1/integrations/$INTEGRATION_ID`.
 
 Upgrading from an earlier version of this bot? Switch the connection to hold
 mode before you deploy this one: without it the agent takes the pending reply
@@ -275,6 +288,21 @@ npm test
 
 Slack and ThunderPhone need to reach your machine: use a tunnel such as
 ngrok, and use its address in steps 3 and 4.
+
+## Privacy: channel messages
+
+To take unmentioned thread replies, the app subscribes to `message.channels`
+and `message.groups`, so Slack sends it every message in channels it is a
+member of, not only call threads. The bot ignores messages outside call
+threads and keeps nothing from them, but they still reach your server. Keep
+it in as few channels as you need, or require an @mention:
+
+1. Set `REQUIRE_MENTION=true`. In channels, a thread reply then reaches the
+   call only when it @mentions the bot (`@Phone Agent offer $20`). Direct
+   messages work as before.
+2. In the Slack app, remove the `message.channels` and `message.groups`
+   bot events and the `channels:history` and `groups:history` scopes
+   (see the note in `slack-app-manifest.yml`), then reinstall the app.
 
 ## Limits
 

@@ -42,6 +42,8 @@ type BotConfig = Pick<
   | "toolHoldTimeoutSeconds"
   | "turnBatchSeconds"
   | "thunderphoneAppUrl"
+  | "requireMention"
+  | "requireSignedCallId"
 >;
 
 export class Bot {
@@ -73,9 +75,13 @@ export class Bot {
     if (call && message.threadTs) {
       // A reply in a call's thread. In a channel, a reply that @mentions the
       // bot arrives as both an app_mention and a message event: use the
-      // message event only. Skip the message that started the call, and
-      // replies from people who aren't allowed (others may chat in the thread).
-      if (message.source === "message" && message.ts !== call.startTs && this.isAllowed(message.user)) {
+      // message event only, or with REQUIRE_MENTION the app_mention only, so
+      // unmentioned channel chatter never reaches the call. Direct messages
+      // have no app_mention event and always use the message event. Skip the
+      // message that started the call, and replies from people who aren't
+      // allowed (others may chat in the thread).
+      const replySource = this.config.requireMention && message.channelType !== "im" ? "mention" : "message";
+      if (message.source === replySource && message.ts !== call.startTs && this.isAllowed(message.user)) {
         action = "reply";
       }
     } else if (message.source === "mention" || message.channelType === "im") {
@@ -286,24 +292,49 @@ export class Bot {
     // Depending on the request format it is unsigned or carries the call id
     // "test-request". Answer it without doing anything.
     const unsignedTest = !req.headers["x-thunderphone-signature-v2"] && !callIdHeader;
-    if (unsignedTest || (callIdHeader === "test-request" && verifyRequest(req, this.config.toolSecret))) {
-      return { status: 200, body: { answer: null, note: "Test request. ask_owner only works on a live call." } };
-    }
+    if (unsignedTest) return TEST_REQUEST_RESULT;
     // Tool requests are signed with the organization's webhook secret.
     if (!verifyRequest(req, this.config.toolSecret)) {
       return { status: 401, body: { error: "invalid signature" } };
     }
 
-    let questionText = "";
-    try {
-      const args = JSON.parse(req.rawBody.toString("utf8") || "{}") as { question?: unknown };
-      questionText = typeof args.question === "string" ? args.question.trim() : "";
-    } catch {
-      return { status: 400, body: { error: "invalid JSON" } };
+    const parsed = parseToolRequest(req.rawBody);
+    if (!parsed) return { status: 400, body: { error: "invalid JSON" } };
+
+    // The call this question belongs to. Only a call id inside the signed
+    // body is trusted: the X-ThunderPhone-Call-ID header is not covered by
+    // the signature, so a captured request resent with another call's id in
+    // the header would post the question to that call's thread.
+    let callId: string | undefined;
+    if (parsed.signedCallId !== undefined) {
+      callId = parsed.signedCallId;
+      if (callIdHeader !== undefined && callIdHeader !== callId) {
+        console.error(`ask_owner: the call id header (${callIdHeader}) differs from the signed call id (${callId}); refused`);
+        return { status: 400, body: { error: "call id mismatch" } };
+      }
+    } else if (callIdHeader === "test-request") {
+      return TEST_REQUEST_RESULT;
+    } else if (this.config.requireSignedCallId) {
+      console.error(
+        'ask_owner: refused a request without a signed call id. Set the API connection\'s request_format to "retell".',
+      );
+      return { status: 200, body: { answer: null, note: UNREACHABLE_NOTE } };
+    } else {
+      // Deprecated (2026-12-08): the "standard" request format carries the
+      // call only in the unsigned header. Remove this path on 2027-03-01.
+      console.warn(
+        'ask_owner: using the unsigned X-ThunderPhone-Call-ID header. Set the API connection\'s request_format to "retell", ' +
+          "then REQUIRE_SIGNED_CALL_ID=true. This fallback is removed on 2027-03-01.",
+      );
+      callId = callIdHeader;
     }
+    if (callId === "test-request") return TEST_REQUEST_RESULT;
+
+    const args = parsed.args as { question?: unknown };
+    const questionText = typeof args.question === "string" ? args.question.trim() : "";
 
     // Anything but a pending reply reaches the agent as the tool's result.
-    const call = this.store.getCall(Number(callIdHeader));
+    const call = callId && /^\d+$/.test(callId) ? this.store.getCall(Number(callId)) : undefined;
     if (!call || call.ended) {
       return { status: 200, body: { answer: null, note: UNREACHABLE_NOTE } };
     }
@@ -340,6 +371,31 @@ export class Bot {
 }
 
 const UNREACHABLE_NOTE = "The owner can't be reached on this call. Offer to take a message.";
+const TEST_REQUEST_RESULT: HttpResult = {
+  status: 200,
+  body: { answer: null, note: "Test request. ask_owner only works on a live call." },
+};
+
+// Reads an ask_owner request body. With the API connection's request_format
+// "retell", ThunderPhone sends {"name", "call": {"call_id", ...}, "args"} and
+// signs those bytes, so the call id is authenticated. With "standard" the
+// body is the arguments alone and the call id is only in a header.
+// Returns undefined for a body that isn't a JSON object.
+export function parseToolRequest(rawBody: Buffer): { args: Record<string, unknown>; signedCallId?: string } | undefined {
+  let body: unknown;
+  try {
+    body = JSON.parse(rawBody.toString("utf8") || "{}");
+  } catch {
+    return undefined;
+  }
+  if (typeof body !== "object" || body === null || Array.isArray(body)) return undefined;
+  const envelope = body as { call?: { call_id?: unknown }; args?: unknown };
+  const callId = envelope.call?.call_id;
+  if ((typeof callId === "string" || typeof callId === "number") && typeof envelope.args === "object" && envelope.args !== null) {
+    return { args: envelope.args as Record<string, unknown>, signedCallId: String(callId) };
+  }
+  return { args: body as Record<string, unknown> };
+}
 const STOPPED_WAITING = ":speech_balloon: The agent had stopped waiting for an answer, so I whispered your reply instead.";
 
 function formatWait(seconds: number): string {
