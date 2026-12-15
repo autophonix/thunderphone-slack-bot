@@ -298,8 +298,9 @@ threads and keeps nothing from them, but they still reach your server. Keep
 it in as few channels as you need, or require an @mention:
 
 1. Set `REQUIRE_MENTION=true`. In channels, a thread reply then reaches the
-   call only when it @mentions the bot (`@Phone Agent offer $20`). Direct
-   messages work as before.
+   call only when it @mentions the bot (`@Phone Agent offer $20`), and the
+   bot's "Reply in this thread" prompts (call start and `ask_owner`
+   questions) say to @mention it. Direct messages work as before.
 2. In the Slack app, remove the `message.channels` and `message.groups`
    bot events and the `channels:history` and `groups:history` scopes
    (see the note in `slack-app-manifest.yml`), then reinstall the app.

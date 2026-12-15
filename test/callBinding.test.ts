@@ -135,6 +135,62 @@ describe("REQUIRE_MENTION", () => {
     expect(api.whisper).toHaveBeenCalledWith(987, "ask about parking");
   });
 
+  describe("tells people how to reply", () => {
+    const start = (channel: string, channelType: string | undefined) => ({
+      source: "mention" as const,
+      channelType,
+      user: OWNER,
+      text: "<@U0BOT> call comcast ask about parking",
+      channel,
+      ts: "1000.0001",
+      threadTs: undefined,
+    });
+
+    it("asks for an @mention in channel threads when it is on", async () => {
+      const { bot, store, posts } = makeBot({ requireMention: true });
+      await bot.onSlackMessage(start("C1", undefined));
+      expect(posts.at(-1)?.text).toContain("Reply in this thread and @mention me to guide the agent");
+      expect(store.getCall(987)?.directMessage).toBe(false);
+
+      await bot.handleAskOwner(toolRequest(987, { question: "Book Tuesday at 10?" }));
+      expect(posts.at(-1)?.text).toContain("Reply in this thread and @mention me to answer.");
+    });
+
+    it("keeps the plain prompt in direct messages", async () => {
+      const { bot, store, posts } = makeBot({ requireMention: true });
+      await bot.onSlackMessage(start("D1", "im"));
+      expect(posts.at(-1)?.text).toContain("Reply in this thread to guide the agent");
+      expect(store.getCall(987)?.directMessage).toBe(true);
+
+      await bot.handleAskOwner(toolRequest(987, { question: "Book Tuesday at 10?" }));
+      expect(posts.at(-1)?.text).toContain("Reply in this thread to answer.");
+    });
+
+    it("keeps the plain prompts when it is off", async () => {
+      const { bot, posts } = makeBot();
+      await bot.onSlackMessage(start("C1", undefined));
+      expect(posts.at(-1)?.text).toContain("Reply in this thread to guide the agent");
+      await bot.handleAskOwner(toolRequest(987, { question: "Book Tuesday at 10?" }));
+      expect(posts.at(-1)?.text).toContain("Reply in this thread to answer.");
+      expect(posts.map((p) => p.text).join("\n")).not.toContain("@mention");
+    });
+
+    it("treats a call saved without the flag in a D channel as a direct message", async () => {
+      const { bot, store, posts } = makeBot({ requireMention: true });
+      store.saveCall({
+        callId: 987,
+        channel: "D1",
+        threadTs: "1000.0001",
+        startTs: "1000.0001",
+        toNumber: "+18005550100",
+        ended: false,
+        createdAt: Date.now(),
+      });
+      await bot.handleAskOwner(toolRequest(987, { question: "Book Tuesday at 10?" }));
+      expect(posts.at(-1)?.text).toContain("Reply in this thread to answer.");
+    });
+  });
+
   it("is read from the environment", () => {
     const base = {
       SLACK_BOT_TOKEN: "xoxb-test",

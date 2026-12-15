@@ -134,11 +134,12 @@ export class Bot {
       toNumber: command.toNumber,
       ended: false,
       createdAt: Date.now(),
+      directMessage: message.channelType === "im",
     });
     const who = command.label === command.toNumber ? command.toNumber : `${command.label} (${command.toNumber})`;
     await say(
       `:telephone_receiver: Calling ${escapeSlack(who)}… (call ${result.callId})\n` +
-        "Reply in this thread to guide the agent while the call is live.",
+        `${this.replyHint(message.channelType === "im")} to guide the agent while the call is live.`,
     );
   }
 
@@ -348,7 +349,8 @@ export class Bot {
         call.channel,
         call.threadTs,
         `:raising_hand: *The agent asks:* ${escapeSlack(questionText)}\n` +
-          `Reply in this thread to answer. The other person is on hold for up to ${formatWait(this.config.toolHoldTimeoutSeconds)}.`,
+          `${this.replyHint(call.directMessage ?? call.channel.startsWith("D"))} to answer. ` +
+          `The other person is on hold for up to ${formatWait(this.config.toolHoldTimeoutSeconds)}.`,
       );
     } catch (error) {
       console.error(`Posting the question for call ${call.callId} failed`, error);
@@ -363,6 +365,16 @@ export class Bot {
     this.lastAsked.set(call.callId, requestId);
     this.store.setQuestion(call.callId, { requestId, askedAt: Date.now() });
     return { status: 200, body: { status: "pending", request_id: requestId } };
+  }
+
+  // How to reach the call from its thread. With REQUIRE_MENTION, channel
+  // replies count only when they @mention the bot (see onSlackMessage), so the
+  // prompt has to say so or answers are ignored while the caller waits on hold.
+  // Direct messages never need the mention.
+  private replyHint(directMessage: boolean): string {
+    return this.config.requireMention && !directMessage
+      ? "Reply in this thread and @mention me"
+      : "Reply in this thread";
   }
 
   private isAllowed(user: string): boolean {
