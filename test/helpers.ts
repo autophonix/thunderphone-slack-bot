@@ -33,6 +33,24 @@ export function toolRequest(callId: number | string, args: unknown, secret = TOO
   });
 }
 
+// An ask_owner request in the "retell" request format: the call id is inside
+// the signed body. ThunderPhone also sends it in the header.
+export function signedToolRequest(
+  callId: number | string,
+  args: unknown,
+  options: { headerCallId?: string | null; secret?: string } = {},
+): SignedRequest {
+  const headerCallId = options.headerCallId === undefined ? String(callId) : options.headerCallId;
+  return signedRequest(
+    options.secret ?? TOOL_SECRET,
+    { name: "ask_owner", call: { call_id: String(callId), direction: "outbound" }, args },
+    {
+      path: "/thunderphone/tools/ask-owner",
+      headers: headerCallId === null ? {} : { "x-thunderphone-call-id": headerCallId },
+    },
+  );
+}
+
 export function turnEvent(callId: number, position: number, text: string, eventId = `evt-${callId}-${position}`) {
   return {
     data: { call_id: callId, position, role: position % 2 ? "user" : "assistant", text, entry_type: "completion" },
@@ -64,6 +82,8 @@ export function makeBot(overrides: Partial<ConstructorParameters<typeof Bot>[0]>
       toolHoldTimeoutSeconds: 600,
       turnBatchSeconds: 4,
       thunderphoneAppUrl: "https://app.thunderphone.com",
+      requireMention: false,
+      requireSignedCallId: false,
       ...overrides,
     },
     store,

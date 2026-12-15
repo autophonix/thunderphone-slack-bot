@@ -1,5 +1,8 @@
 # Create the Slack app from this manifest: api.slack.com/apps -> Create New App
 # -> From a manifest. Replace YOUR-BOT-URL with your server's public address.
+# With REQUIRE_MENTION=true, delete channels:history, groups:history,
+# message.channels and message.groups: the bot then only receives messages
+# that @mention it in channels, plus its direct messages.
 display_information:
   name: Phone Agent
   description: Start, follow and steer phone calls made by your ThunderPhone agent.

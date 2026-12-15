@@ -15,6 +15,9 @@ export interface CallRecord {
   toNumber: string;
   ended: boolean;
   createdAt: number; // ms since epoch
+  // The call was started from a direct message (no @mention needed to reply).
+  // Missing on records saved before this field existed.
+  directMessage?: boolean;
   // The ask_owner question the agent is on hold for, if any.
   question?: PendingQuestion;
 }
